@@ -10441,7 +10441,7 @@ program
           const line = (stdout || '').split('\n').filter((l) => l.trim().startsWith('{')).pop()
           if (line) {
             const st = JSON.parse(line) as { mode: string; total: number; matched: number; verdict: string }
-            const label = st.mode === 'passphrase' ? '口令' : '密钥'
+            const label = st.mode === 'passphrase' ? '口令' : st.mode === 'key' ? '密钥' : '凭据'
             if (st.mode === 'none') {
               console.log(chalk.yellow(`  数据可读性: 未配置凭据（${st.total} 个库都读不了）`))
             } else if (st.verdict === 'no-databases' || st.total === 0) {
@@ -10451,8 +10451,11 @@ program
             } else if (st.verdict === 'ok') {
               console.log(chalk.green(`  数据可读性: ${label}可解开 ${st.matched}/${st.total} 个库`))
             } else {
-              console.log(chalk.yellow(`  数据可读性: 只有 ${st.matched}/${st.total} 个库可读 —— ${label}可能不对`))
-              console.log(chalk.gray('    先验证: python3 scripts/nt_decrypt.py key-status'))
+              // 这里测的只是 Python 读库路线。WCDB 路线（messages / export json 默认走它）
+              // 可能照样能读——过去这句直接说"口令可能不对"，让能正常读的人去重抓密钥。
+              console.log(chalk.yellow(`  数据可读性（Python 路线）: ${st.matched}/${st.total} 个库可解开`))
+              console.log(chalk.gray('    若 weflow-cli messages 能读到消息，说明 WCDB 路线正常，只是 Python 路线（HTML 导出等）缺密钥'))
+              console.log(chalk.gray('    补齐: 管理员终端运行 weflow-cli dbkey --scan --save'))
             }
           }
         } catch {

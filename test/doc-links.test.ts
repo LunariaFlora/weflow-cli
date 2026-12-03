@@ -30,7 +30,13 @@ test('文档里的相对链接都指向存在的文件', () => {
   const broken: string[] = []
   let checked = 0
   for (const name of docs) {
+    // 代码块与行内代码里的 `[x](./y)` 是示例（日志、源码片段），不是链接；渲染器也不会把它
+    // 渲染成链接。不剔掉会把示例报成死链（2026-12：CHANGELOG 与 AGENT_EXPERIMENTS 里各有示例）。
+    // 用等长空格替换而不是删除，行号保持不变。
+    const blank = (s: string) => s.replace(/[^\n]/g, ' ')
     const text = readFileSync(join(ROOT, name), 'utf8')
+      .replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, blank)
+      .replace(/`[^`\n]+`/g, blank)
     for (const match of text.matchAll(LINK)) {
       const target = match[1].split('#')[0].trim()
       if (!target || /^(https?:|mailto:|data:|#)/.test(target)) continue

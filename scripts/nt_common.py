@@ -16,6 +16,7 @@
 """
 
 import pathlib
+import re
 from pathlib import Path
 
 # 与 message_*.db 同目录、但不是消息分片的派生库。
@@ -158,8 +159,188 @@ def decode_content(value):
     if data[:4] == ZSTD_MAGIC:
         try:
             import zstandard
-            return zstandard.ZstdDecompressor().decompress(data).decode('utf-8', 'ignore')
+            try:
+                return zstandard.ZstdDecompressor().decompress(data).decode('utf-8', 'ignore')
+            except zstandard.ZstdError:
+                # 一次性解压要求帧头写明原始长度；没写的帧（流式写入）只能走流式读。
+                import io
+                reader = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data))
+                return reader.read().decode('utf-8', 'ignore')
         except Exception:
             # 声称是 zstd 但内容坏了：回退成按字节解码，不抛也不丢整条消息。
             return data.decode('utf-8', 'ignore')
     return data.decode('utf-8', 'ignore')
+
+
+# ---- 合并转发 / 表情的结构化解析 ------------------------------------------------
+#
+# 两条读取路径（nt_decrypt 的 JSON 与 export_chat_html 的 HTML）共用这一份，
+# 免得又长出两套各自出错的解析。
+#
+# 合并转发（appmsg type 19）的真实结构（2026-12 实测 4.x）：
+#   <appmsg><title/><des/><type>19</type><recorditem>转义后的 XML</recorditem></appmsg>
+#   转义 XML = <recordinfo><title/><desc/><datalist count="N">
+#                <dataitem datatype="2" dataid="..."><datadesc/><sourcename/>
+#                  <sourcetime/><srcMsgCreateTime/><fullmd5/><cdndataurl/>...</dataitem>
+#              </datalist></recordinfo>
+#   嵌套转发（datatype 17）在 dataitem 里再带一份 <recordxml><recordinfo>…</recordinfo></recordxml>。
+
+RECORD_ITEM_LABELS = {
+    1: '文本', 2: '图片', 3: '语音', 4: '视频', 5: '链接', 6: '位置', 7: '音乐',
+    8: '文件', 16: '名片', 17: '聊天记录', 19: '小程序', 22: '视频号',
+    37: '表情',   # 实测 datadesc 为“[动画表情]”
+}
+RECORD_MAX_DEPTH = 5
+
+
+def _xml_child_text(node, tag):
+    child = node.find(tag)
+    if child is None or child.text is None:
+        return ''
+    return child.text.strip()
+
+
+def _parse_recordinfo_xml(xml_text, depth=0):
+    import xml.etree.ElementTree as ET
+    text = (xml_text or '').strip()
+    if not text:
+        return None
+    if '<recordinfo' not in text and '&lt;recordinfo' in text:
+        import html as _html
+        text = _html.unescape(text)
+    text = text.replace('<![CDATA[', '').replace(']]>', '')
+    start = text.find('<recordinfo')
+    end = text.rfind('</recordinfo>')
+    if start < 0 or end < 0:
+        return None
+    try:
+        root = ET.fromstring(text[start:end + len('</recordinfo>')])
+    except ET.ParseError:
+        # 调用方可能已把整段反转义过（HTML 导出器会对 `&lt;` 连解两次），正文里的
+        # `&`/`<` 变成裸字符，严格解析必然失败。退到逐条正则提取，不丢整条转发。
+        return _parse_recordinfo_loose(text[start:end + len('</recordinfo>')])
+    items = []
+    datalist = root.find('datalist')
+    for node in (datalist.findall('dataitem') if datalist is not None else []):
+        try:
+            datatype = int(node.get('datatype') or 0)
+        except ValueError:
+            datatype = 0
+        item = {
+            'type': datatype,
+            'label': RECORD_ITEM_LABELS.get(datatype, '类型 %d' % datatype),
+            'sender': _xml_child_text(node, 'sourcename'),
+            'time': _xml_child_text(node, 'sourcetime'),
+            'text': _xml_child_text(node, 'datadesc'),
+        }
+        title = _xml_child_text(node, 'datatitle')
+        if title:
+            item['title'] = title
+        created = _xml_child_text(node, 'srcMsgCreateTime')
+        if created.isdigit():
+            item['createTime'] = int(created)
+        for src, dst in (('fullmd5', 'md5'), ('datafmt', 'format'), ('link', 'url')):
+            value = _xml_child_text(node, src)
+            if value:
+                item[dst] = value
+        if datatype == 17 and depth < RECORD_MAX_DEPTH:
+            nested_xml = node.find('recordxml')
+            if nested_xml is not None:
+                nested = _parse_recordinfo_xml(
+                    ET.tostring(nested_xml, encoding='unicode'), depth + 1)
+                if nested:
+                    item['forward'] = nested
+        items.append(item)
+    return {
+        'title': _xml_child_text(root, 'title'),
+        'desc': _xml_child_text(root, 'desc'),
+        'items': items,
+    }
+
+
+def _loose_tag(fragment, tag):
+    import html as _html
+    match = re.search(r'<%s(?:\s[^>/]*)?>(.*?)</%s>' % (tag, tag), fragment, re.S)
+    return _html.unescape(match.group(1).strip()) if match else ''
+
+
+def _parse_recordinfo_loose(text):
+    """正则版：只取平铺字段，嵌套转发（datatype 17）只留标签，不递归。"""
+    body = re.sub(r'<recordxml>.*?</recordxml>', '', text, flags=re.S)
+    head = body.split('<datalist', 1)[0]
+    items = []
+    for chunk in re.split(r'<dataitem\b', body)[1:]:
+        chunk = chunk.split('</dataitem>', 1)[0]
+        m = re.match(r'[^>]*datatype="(\d+)"', chunk)
+        datatype = int(m.group(1)) if m else 0
+        item = {
+            'type': datatype,
+            'label': RECORD_ITEM_LABELS.get(datatype, '类型 %d' % datatype),
+            'sender': _loose_tag(chunk, 'sourcename'),
+            'time': _loose_tag(chunk, 'sourcetime'),
+            'text': _loose_tag(chunk, 'datadesc'),
+        }
+        title = _loose_tag(chunk, 'datatitle')
+        if title:
+            item['title'] = title
+        created = _loose_tag(chunk, 'srcMsgCreateTime')
+        if created.isdigit():
+            item['createTime'] = int(created)
+        for src, dst in (('fullmd5', 'md5'), ('datafmt', 'format'), ('link', 'url')):
+            value = _loose_tag(chunk, src)
+            if value:
+                item[dst] = value
+        items.append(item)
+    if not items:
+        return None
+    return {'title': _loose_tag(head, 'title'), 'desc': _loose_tag(head, 'desc'), 'items': items}
+
+
+def parse_merged_forward(content):
+    """合并转发消息正文 → {title, desc, items[]}；不是合并转发或解析不了回 None。
+
+    每个 item：type/label/sender/time/text，另有可选 title/createTime/md5/format/url，
+    嵌套转发在 item['forward'] 里递归同样的结构。
+    """
+    text = content or ''
+    match = re.search(r'<recorditem>(.*?)</recorditem>', text, re.S)
+    if not match:
+        return None
+    return _parse_recordinfo_xml(match.group(1))
+
+
+def format_merged_forward(record, indent=0, limit=None):
+    """结构化转发 → 多行可读文本（给 parsedContent / txt 用）。"""
+    lines = []
+    pad = '  ' * indent
+    for item in record.get('items', []):
+        who = item.get('sender') or '?'
+        if item.get('type') == 1:
+            body = item.get('text', '')
+        elif item.get('type') == 17:
+            body = '[聊天记录] ' + (item.get('forward', {}).get('title') or item.get('text', ''))
+        else:
+            detail = item.get('title') or item.get('text') or ''
+            body = '[%s]%s' % (item['label'], (' ' + detail) if detail else '')
+        lines.append('%s%s: %s' % (pad, who, body))
+        if item.get('type') == 17 and item.get('forward'):
+            lines.extend(format_merged_forward(item['forward'], indent + 1).splitlines())
+        if limit and len(lines) >= limit:
+            lines.append(pad + '…')
+            break
+    return '\n'.join(lines)
+
+
+EMOJI_FIELDS = ('md5', 'cdnurl', 'thumburl', 'encrypturl', 'aeskey', 'externurl',
+                'externmd5', 'width', 'height', 'productid', 'len')
+
+
+def parse_emoji(content):
+    """表情消息正文（<emoji .../>）→ 字段字典；取不到回 None。"""
+    match = re.search(r'<emoji\b([^>]*)/?>', content or '', re.S)
+    if not match:
+        return None
+    import html as _html
+    attrs = dict((k, _html.unescape(v)) for k, v in re.findall(r'(\w+)="([^"]*)"', match.group(1)))
+    out = {k: attrs[k] for k in EMOJI_FIELDS if attrs.get(k)}
+    return out or None

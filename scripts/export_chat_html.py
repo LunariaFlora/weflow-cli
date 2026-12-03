@@ -1677,26 +1677,33 @@ def render_merged_forward(content):
     """
     if not content or '<recorditem' not in content:
         return None
-    block = re.search(r'<recorditem[^>]*>(.*?)</recorditem>', content, re.S)
-    if not block:
+    from nt_common import parse_merged_forward
+    record = parse_merged_forward(content)
+    if not record or not record.get('items'):
         return None
-    inner = block.group(1)
-    titles = []
-    # dataitem 可能没有闭合（微信历史上见过自闭合式写法），所以逐个 title 取更稳
-    for item in re.split(r'<dataitem\b', inner)[1:]:
-        t = readable_fragment(extract_xml_text(item, 'title'))
-        if t:
-            titles.append(t)
-    if not titles:
-        for t in re.findall(r'<title>(.*?)</title>', inner, re.S):
-            t = readable_fragment(t)
-            if t:
-                titles.append(t)
-    if not titles:
-        return None
-    lis = ''.join('<li>%s</li>' % escape_html(x) for x in titles)
-    return ('<details class="msg-forward"><summary>合并转发（%d 条）</summary>'
-            '<ol class="msg-forward-list">%s</ol></details>' % (len(titles), lis))
+    return _render_forward_record(record)
+
+
+def _render_forward_record(record):
+    """结构化合并转发 → 可折叠的 HTML。真实条目在 `<datadesc>`（不是 `<title>`，
+    旧实现按 title 取，实测 4.x 数据一条也取不到，转发只剩一个标题）。"""
+    lis = []
+    for item in record.get('items', []):
+        who = escape_html(item.get('sender') or '?')
+        when = escape_html(item.get('time') or '')
+        if item.get('type') == 1:
+            body = escape_html(item.get('text', ''))
+        elif item.get('type') == 17 and item.get('forward'):
+            body = _render_forward_record(item['forward'])
+        else:
+            detail = item.get('title') or item.get('text') or ''
+            body = escape_html('[%s]%s' % (item.get('label', ''), (' ' + detail) if detail else ''))
+        meta = '<span class="fw-who">%s</span>%s' % (
+            who, (' <span class="fw-time">%s</span>' % when) if when else '')
+        lis.append('<li>%s<div class="fw-body">%s</div></li>' % (meta, body))
+    title = escape_html(record.get('title') or '聊天记录')
+    return ('<details class="msg-forward"><summary>合并转发 · %s（%d 条）</summary>'
+            '<ol class="msg-forward-list">%s</ol></details>' % (title, len(lis), ''.join(lis)))
 
 
 def escape_html(text):
@@ -2545,6 +2552,10 @@ body {{
 .msg-forward {{ font-size: 13px; }}
 .msg-forward summary {{ cursor: pointer; color: #576b95; }}
 .msg-forward-list {{ margin: 6px 0 0 18px; }}
+.msg-forward-list li {{ margin: 4px 0; }}
+.fw-who {{ font-weight: 600; }}
+.fw-time {{ color: #999; font-size: 12px; margin-left: 4px; }}
+.fw-body {{ white-space: pre-wrap; word-break: break-word; }}
 .msg-row.hit .msg-bubble {{
   outline: 3px solid #f5a623;
   outline-offset: 2px;
