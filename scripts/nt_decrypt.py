@@ -464,6 +464,16 @@ def _normalize_nt_root(root):
 
 def find_nt_databases(root=None):
     """Find all NT-format databases under xwechat_files (message + contact)."""
+    if not root:
+        # 先用配置里的数据目录。过去这里直接猜 %USERPROFILE%\Documents\xwechat_files：
+        # 数据目录迁到别处的机器（实测 D:\...\xwechat_files）上，那里恰好还留着一份旧账号数据，
+        # 于是 key-status 拿当前密钥去开旧库，报 0/8 "口令不对"，而真实数据读得好好的。
+        try:
+            from _utils import load_config
+            cfg = load_config() or {}
+            root = cfg.get('dbPath') or cfg.get('ntDbPath') or None
+        except Exception:
+            root = None
     if root:
         normalized_root = _normalize_nt_root(root)
         candidates = [normalized_root] if normalized_root else []
@@ -1639,10 +1649,19 @@ def _message_dict(row, sender_id_map, name_map, own_wxid, is_group=False):
     # 最终输出 `[未识别的消息类型 1]` —— 消息还在，正文没了，下游按
     # `parsedContent` 做的关键词 / @所有人 筛选就漏掉这些通知。
     # `_decode_content()` 已经处理三种形态（str / zstd frame / 普通 bytes），复用它即可。
+    # 非文本消息的原文（appmsg / 表情 XML）同样是 zstd BLOB。过去这里只给 `content`
+    # 赋 str，BLOB 一律成了空串，于是 `rawContent` 也空了——合并转发的每一条内容、
+    # 表情的 md5/cdnurl 全在这一步丢掉，下游再怎么解析也拿不回来。
+    # `content` 维持原语义（非文本只认已是 str 的），`rawContent` 一律给解压后的原文。
+    decoded_raw = _decode_content(raw_content)
     if local_type == 1:
-        content = _decode_content(raw_content)
+        content = decoded_raw
     else:
         content = raw_content if isinstance(raw_content, str) else ""
+        # 只收能读的原文（XML）；解不出文本的二进制不往 rawContent 里塞乱码。
+        # 不能只看首字符：实测有 XML 前面带着 `发送人:\n` 前缀或空白/BOM 的行。
+        if not re.search(r'<(?:msg|appmsg|emoji|sysmsg|voipmsg|\?xml)\b', decoded_raw[:512]):
+            decoded_raw = content
 
     # `content`/`rawContent` stay exactly as stored; only `parsedContent` - the
     # field every consumer reads first - gets the display-ready form.
@@ -1655,7 +1674,7 @@ def _message_dict(row, sender_id_map, name_map, own_wxid, is_group=False):
     else:
         display = non_text_display(local_type, raw_content)
 
-    return {
+    message = {
         "localId": row.get('local_id') or 0,
         "serverId": str(row.get('server_id') or ''),
         "localType": local_type,
@@ -1664,11 +1683,27 @@ def _message_dict(row, sender_id_map, name_map, own_wxid, is_group=False):
         "senderUsername": sender_username,
         "senderDisplay": sender_display,
         "content": content,
-        "rawContent": content,
+        "rawContent": decoded_raw,
         # 文本不截断：末尾的 `@所有人` 一类关键词正是下游筛选要用的，截掉等于静默漏消息
         # （issue #12）。非文本仍保留 200 字的展示上限——它们是标签和标题，不是正文。
         "parsedContent": display if local_type == 1 else display[:200],
     }
+
+    from nt_common import parse_merged_forward, format_merged_forward, parse_emoji
+    lt = int(local_type or 0)
+    if lt & 0xFFFFFFFF == APPMSG_SUBTYPE and (lt >> 32) == 19:
+        record = parse_merged_forward(decoded_raw)
+        if record:
+            message["forward"] = record
+            # 合并转发里装的是真实聊天内容，和文本一样不截断：截成标签等于没导出。
+            title = record.get('title') or '聊天记录'
+            body = format_merged_forward(record)
+            message["parsedContent"] = '[聊天记录] %s\n%s' % (title, body) if body else '[聊天记录] %s' % title
+    elif lt == 47:
+        emoji = parse_emoji(decoded_raw)
+        if emoji:
+            message["emoji"] = emoji
+    return message
 
 
 def get_messages(conns, talker, limit=100, offset=0, name_map=None, own_wxid=None,
@@ -2431,29 +2466,55 @@ def main():
 
         dbs = find_nt_databases(getattr(args, 'root', None))
         total, matched, mode, detail = len(dbs), 0, 'none', ''
-        if pass_enc:
-            mode = 'passphrase'
-            plain = _plain(pass_enc)
-            for item in dbs:
-                path = item['path'] if isinstance(item, dict) else item
-                try:
-                    if verify_passphrase_native(plain, path):
-                        matched += 1
-                except Exception:
-                    pass
-        elif key_enc and salt:
-            mode = 'key'
-            raw = f"x'{_plain(key_enc)}{salt}'"
-            for item in dbs:
-                path = item['path'] if isinstance(item, dict) else item
-                try:
-                    conn, _ = connect_nt_db(path, _plain(key_enc), salt)
-                    conn.execute('SELECT count(*) FROM sqlite_master').fetchone()
-                    conn.close()
+        # 与真正读库时 `derive_database_key` 的顺序一致：dbKeyMap（按盐）→ 口令派生 →
+        # 配置里的 (key, salt) 对。过去这里只要有口令就**只**试口令，于是"口令派生不了、
+        # 但 ntKey/dbKeyMap 能读"的机器被报成 0/N、劝人换口令，而 messages 明明读得出来。
+        from nt_common import scan_key_map
+        key_map = scan_key_map()
+        pairs = []
+        for k_name, s_name in (('ntKey', 'ntSalt'), ('contactKey', 'contactSalt'),
+                               ('snsKey', 'snsSalt'), ('bizKey', 'bizSalt')):
+            k_val, s_val = str(cfg.get(k_name) or ''), str(cfg.get(s_name) or '')
+            if k_val and s_val:
+                pairs.append((k_name, k_val, s_val.lower()))
+        plain_pass = _plain(pass_enc) if pass_enc else ''
+        by_method = {'dbKeyMap': 0, 'passphrase': 0, 'key': 0}
+        if key_map or plain_pass or pairs:
+            mode = 'passphrase' if (plain_pass and not key_map and not pairs) else \
+                   'key' if (pairs and not key_map and not plain_pass) else 'credentials'
+
+        def _opens(path, key_hex, salt_hex):
+            try:
+                conn, _ = connect_nt_db(path, key_hex, salt_hex)
+                conn.execute('SELECT count(*) FROM sqlite_master').fetchone()
+                conn.close()
+                return True
+            except Exception:
+                return False
+
+        for item in (dbs if mode != 'none' else []):
+            path = item['path'] if isinstance(item, dict) else item
+            try:
+                with open(path, 'rb') as fh:
+                    file_salt = fh.read(16).hex()
+            except OSError:
+                continue
+            if file_salt in key_map and _opens(path, key_map[file_salt], file_salt):
+                by_method['dbKeyMap'] += 1
+                matched += 1
+                continue
+            try:
+                if plain_pass and verify_passphrase_native(plain_pass, path):
+                    by_method['passphrase'] += 1
                     matched += 1
-                except Exception:
-                    pass
-        else:
+                    continue
+            except Exception:
+                pass
+            # 每对都试：实测配置里的 ntSalt 与能用它打开的分片文件头并不相同，按盐过滤会漏。
+            if any(_opens(path, _plain(k), s) for _, k, s in pairs):
+                by_method['key'] += 1
+                matched += 1
+        if mode == 'none':
             detail = '配置里没有密钥/口令'
 
         # total==0 与 mismatch 是两件事：一个是"一个库都没找到"（路径/权限问题），
@@ -2464,15 +2525,21 @@ def main():
                    else 'partial' if matched else 'mismatch')
         if args.json:
             print(json.dumps({'mode': mode, 'total': total, 'matched': matched,
-                              'verdict': verdict, 'detail': detail}, ensure_ascii=True))
+                              'verdict': verdict, 'detail': detail, 'byMethod': by_method},
+                             ensure_ascii=True))
         else:
             if verdict == 'no-databases':
                 print('未找到可读的数据库（检查数据目录路径与文件权限）')
             elif mode == 'none':
                 print(f'未配置凭据：{detail}；{total} 个库都无法读取')
             else:
-                label = '口令' if mode == 'passphrase' else '密钥'
-                print(f'{label}可解开 {matched}/{total} 个库')
+                label = {'passphrase': '口令', 'key': '密钥'}.get(mode, '凭据')
+                print(f'{label}可解开 {matched}/{total} 个库'
+                      f'（按盐的库密钥 {by_method["dbKeyMap"]}、口令派生 {by_method["passphrase"]}、'
+                      f'配置密钥 {by_method["key"]}）')
+                if verdict != 'ok':
+                    print('  这里只验证 Python 读库路线；messages/export json 可能走 WCDB 路线仍能读。'
+                          '要让 Python 路线读全，在管理员终端运行: weflow-cli dbkey --scan --save')
                 if verdict == 'mismatch':
                     print('  当前凭据与这些库都不匹配——口令/密钥不对，或它们属于另一套凭据')
                 elif verdict == 'partial':

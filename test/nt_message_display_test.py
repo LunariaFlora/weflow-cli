@@ -239,3 +239,103 @@ class ContactFilterTests(unittest.TestCase):
         many.append({'username': 'wxid_target', 'displayName': '目标'})
         hits = nt.filter_contacts(many, '目标', 5)
         self.assertEqual([c['username'] for c in hits], ['wxid_target'])
+
+
+# 真实 4.x 合并转发的结构（2026-12 实测，内容为编造）：recorditem 里是**转义后的** recordinfo，
+# 每条在 dataitem 的 datadesc / sourcename / sourcetime 里；datatype 17 是嵌套转发。
+_REAL_FORWARD = (
+    '<msg><appmsg><title>群聊的聊天记录</title><des>联系人A: 第一句</des><type>19</type>'
+    '<recorditem>&lt;recordinfo&gt;&lt;title&gt;群聊的聊天记录&lt;/title&gt;'
+    '&lt;desc&gt;联系人A: 第一句&lt;/desc&gt;&lt;datalist count="3"&gt;'
+    '&lt;dataitem datatype="1" dataid="a1"&gt;&lt;datadesc&gt;第一句 &amp;amp; 符号&lt;/datadesc&gt;'
+    '&lt;sourcename&gt;联系人A&lt;/sourcename&gt;&lt;sourcetime&gt;2026-11-01 10:00&lt;/sourcetime&gt;'
+    '&lt;srcMsgCreateTime&gt;1793500000&lt;/srcMsgCreateTime&gt;&lt;/dataitem&gt;'
+    '&lt;dataitem datatype="2" dataid="a2"&gt;&lt;datadesc&gt;&lt;/datadesc&gt;'
+    '&lt;fullmd5&gt;0123456789abcdef0123456789abcdef&lt;/fullmd5&gt;'
+    '&lt;sourcename&gt;联系人B&lt;/sourcename&gt;&lt;/dataitem&gt;'
+    '&lt;dataitem datatype="17" dataid="a3"&gt;&lt;datadesc&gt;嵌套&lt;/datadesc&gt;'
+    '&lt;sourcename&gt;我&lt;/sourcename&gt;&lt;recordxml&gt;&lt;recordinfo&gt;&lt;title&gt;内层记录&lt;/title&gt;'
+    '&lt;datalist count="1"&gt;&lt;dataitem datatype="1"&gt;&lt;datadesc&gt;内层的话&lt;/datadesc&gt;'
+    '&lt;sourcename&gt;联系人C&lt;/sourcename&gt;&lt;/dataitem&gt;&lt;/datalist&gt;&lt;/recordinfo&gt;'
+    '&lt;/recordxml&gt;&lt;/dataitem&gt;&lt;/datalist&gt;&lt;/recordinfo&gt;</recorditem></appmsg></msg>'
+)
+
+
+class ForwardAndEmojiExportTests(unittest.TestCase):
+    """压缩的非文本原文不许在读取这一步丢掉：rawContent / forward / emoji。"""
+
+    def setUp(self):
+        if not _HAVE_ZSTD:
+            self.skipTest('没有 zstandard')
+
+    def test_compressed_forward_keeps_raw_xml(self):
+        got = nt._message_dict(row(19 * 2 ** 32 + 49, zstd(_REAL_FORWARD)), {}, {}, 'wxid_me')
+        self.assertIn('<recorditem>', got['rawContent'])
+
+    def test_forward_is_expanded_into_items(self):
+        got = nt._message_dict(row(19 * 2 ** 32 + 49, zstd(_REAL_FORWARD)), {}, {}, 'wxid_me')
+        fw = got['forward']
+        self.assertEqual(fw['title'], '群聊的聊天记录')
+        self.assertEqual([i['sender'] for i in fw['items']], ['联系人A', '联系人B', '我'])
+        self.assertEqual(fw['items'][0]['text'], '第一句 & 符号')
+        self.assertEqual(fw['items'][0]['createTime'], 1793500000)
+        self.assertEqual(fw['items'][1]['label'], '图片')
+        self.assertEqual(fw['items'][1]['md5'], '0123456789abcdef0123456789abcdef')
+        self.assertEqual(fw['items'][2]['forward']['items'][0]['text'], '内层的话')
+
+    def test_forward_parsed_content_is_readable_and_not_clipped(self):
+        got = nt._message_dict(row(19 * 2 ** 32 + 49, zstd(_REAL_FORWARD)), {}, {}, 'wxid_me')
+        text = got['parsedContent']
+        self.assertTrue(text.startswith('[聊天记录] 群聊的聊天记录'))
+        self.assertIn('联系人A: 第一句 & 符号', text)
+        self.assertIn('联系人B: [图片]', text)
+        self.assertIn('联系人C: 内层的话', text)
+
+    def test_forward_without_recorditem_keeps_old_label(self):
+        xml = '<msg><appmsg><title>群聊的聊天记录</title><type>19</type></appmsg></msg>'
+        got = nt._message_dict(row(19 * 2 ** 32 + 49, zstd(xml)), {}, {}, 'wxid_me')
+        self.assertNotIn('forward', got)
+        self.assertEqual(got['parsedContent'], '[聊天记录] 群聊的聊天记录')
+
+    def test_compressed_emoji_keeps_md5_and_url(self):
+        xml = ('<msg><emoji fromusername="a" md5="0123456789abcdef0123456789abcdef" '
+               'cdnurl="http://example.invalid/e?a=1&amp;b=2" width="120" height="120" /></msg>')
+        got = nt._message_dict(row(47, zstd(xml)), {}, {}, 'wxid_me')
+        self.assertEqual(got['parsedContent'], '[表情]')
+        self.assertEqual(got['emoji']['md5'], '0123456789abcdef0123456789abcdef')
+        self.assertEqual(got['emoji']['cdnurl'], 'http://example.invalid/e?a=1&b=2')
+        self.assertIn('<emoji', got['rawContent'])
+
+    def test_undecodable_blob_does_not_leak_into_raw(self):
+        got = nt._message_dict(row(3, b'\x00\x01\x02'), {}, {}, 'wxid_me')
+        self.assertEqual(got['rawContent'], '')
+
+    def test_zstd_frame_without_content_size_still_decodes(self):
+        import io
+        buf = io.BytesIO()
+        with zstandard.ZstdCompressor().stream_writer(buf, closefd=False) as w:
+            w.write('<msg><emoji md5="abc"/></msg>'.encode())
+        from nt_common import decode_content
+        self.assertIn('<emoji', decode_content(buf.getvalue()))
+
+
+class FindDatabasesUsesConfigTests(unittest.TestCase):
+    """没传 --root 时先用配置里的数据目录，而不是猜 Documents\\xwechat_files。
+
+    2026-12 实测：数据目录迁到 D 盘的机器上，Documents 下还留着一份旧账号数据，
+    key-status 拿当前口令去开旧库，报 0/8；改对目录后是 17/17。"""
+
+    def test_config_db_path_wins_over_guessed_default(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(tmp, 'real', 'xwechat_files', 'wxid_a', 'db_storage', 'message')
+            os.makedirs(real)
+            with open(os.path.join(real, 'message_0.db'), 'wb') as fh:
+                fh.write(b'\0' * 4096)
+            cfg_root = os.path.join(tmp, 'real', 'xwechat_files')
+            fake_utils = types.SimpleNamespace(load_config=lambda: {'dbPath': cfg_root})
+            with patch.dict(sys.modules, {'_utils': fake_utils}):
+                found = nt.find_nt_databases()
+            paths = [d['path'] if isinstance(d, dict) else d for d in found]
+            self.assertTrue(paths, '配置目录下的库没被找到')
+            self.assertTrue(all(p.startswith(cfg_root) for p in paths), paths)

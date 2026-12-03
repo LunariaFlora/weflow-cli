@@ -1,7 +1,6 @@
 """引用 / 合并转发渲染的测试（合成 XML）。
 
-**真实样本没有**：本机消息库里引用 0 命中、recorditem 0 命中。
-所以这里能证明的是"给定已知形态能正确渲染、解析不出来会安全退回"，证不了真实数据表现。
+引用部分仍是合成 XML；合并转发的 fixture 按 2026-12 实测的 4.x 真实结构编写（内容编造）。
 """
 from __future__ import annotations
 
@@ -25,10 +24,15 @@ QUOTE = """<msg><appmsg>
   <refermsg><displayname>联系人A</displayname><content>会议纪要发了吗？</content></refermsg>
 </appmsg></msg>"""
 
-FORWARD = """<msg><appmsg><title>群聊的聊天记录</title><type>19</type>
-<recorditem><dataitem datatype="1"><title>联系人A：第一句</title></dataitem>
-<dataitem datatype="1"><title>我：第二句</title></dataitem></recorditem>
-</appmsg></msg>"""
+# 2026-12 起有了真实样本：recorditem 里是**转义后的** recordinfo，条目正文在 datadesc，
+# 发送人在 sourcename（旧版本测试按 <title> 取，是没有样本时的猜测，真实数据一条也取不到）。
+FORWARD = ('<msg><appmsg><title>群聊的聊天记录</title><type>19</type><recorditem>'
+           '&lt;recordinfo&gt;&lt;title&gt;群聊的聊天记录&lt;/title&gt;&lt;datalist count="2"&gt;'
+           '&lt;dataitem datatype="1"&gt;&lt;datadesc&gt;第一句&lt;/datadesc&gt;'
+           '&lt;sourcename&gt;联系人A&lt;/sourcename&gt;&lt;/dataitem&gt;'
+           '&lt;dataitem datatype="1"&gt;&lt;datadesc&gt;第二句 &amp;lt;script&amp;gt;&lt;/datadesc&gt;'
+           '&lt;sourcename&gt;我&lt;/sourcename&gt;&lt;/dataitem&gt;'
+           '&lt;/datalist&gt;&lt;/recordinfo&gt;</recorditem></appmsg></msg>')
 
 
 class QuoteTest(unittest.TestCase):
@@ -68,10 +72,12 @@ class ForwardTest(unittest.TestCase):
     def test_counts_and_lists_items(self):
         html = ech.render_merged_forward(FORWARD)
         self.assertIsNotNone(html)
-        self.assertIn('合并转发（2 条）', html)
+        self.assertIn('（2 条）', html)
         self.assertIn('第一句', html)
         self.assertIn('第二句', html)
+        self.assertIn('联系人A', html)
         self.assertIn('<details', html)
+        self.assertNotIn('<script>', html)
 
     def test_no_recorditem_returns_none(self):
         self.assertIsNone(ech.render_merged_forward('<msg><appmsg><title>x</title></appmsg></msg>'))
@@ -83,3 +89,20 @@ class ForwardTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ForwardAlreadyUnescapedTest(unittest.TestCase):
+    """HTML 导出器会先把 `&lt;` 连解两次，转发正文里的 `&` 变成裸字符——严格 XML 解析会失败。
+    2026-12 实测一天 4 条转发里有 2 条因此退化成普通卡片。"""
+
+    def test_bare_ampersand_still_expands(self):
+        content = ('<msg><appmsg><title>群聊的聊天记录</title><type>19</type><recorditem>'
+                   '<recordinfo><title>群聊的聊天记录</title><datalist count="2">'
+                   '<dataitem datatype="1"><datadesc>A & B 一起</datadesc><sourcename>联系人A</sourcename></dataitem>'
+                   '<dataitem datatype="2"><datadesc></datadesc><sourcename>联系人B</sourcename></dataitem>'
+                   '</datalist></recordinfo></recorditem></appmsg></msg>')
+        html = ech.render_merged_forward(content)
+        self.assertIsNotNone(html)
+        self.assertIn('（2 条）', html)
+        self.assertIn('A &amp; B 一起', html)
+        self.assertIn('[图片]', html)

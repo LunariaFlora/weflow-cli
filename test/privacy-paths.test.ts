@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process'
 import type { Message } from '../src/types.js'
 import { DbPathService } from '../src/core/dbPathService.js'
 import { WcdbCore } from '../src/core/wcdbCore.js'
-import { createWeFlowEnvelope } from '../src/services/messageContract.js'
+import { createWeFlowEnvelope, weFlowMessageType } from '../src/services/messageContract.js'
 import { createPythonProcessEnv, safeSubprocessError } from '../src/utils/pythonProcessEnv.js'
 
 test('expands home directory prefixes without changing other paths', () => {
@@ -300,6 +300,14 @@ test('accepts only strict HTTPS WeChat article URLs', () => {
   assert.equal(isAllowedWeChatArticleUrl('https://mp.weixin.qq.com.evil.test/s/example'), false)
   assert.equal(isAllowedWeChatArticleUrl('https://evil.test/?next=mp.weixin.qq.com'), false)
   assert.equal(isAllowedWeChatArticleUrl('https://user:pass@mp.weixin.qq.com/s/example'), false)
+})
+
+test('4.x appmsg family (apptype in the high 32 bits) maps by its low bits', () => {
+  assert.equal(weFlowMessageType(19 * 2 ** 32 + 49), 'link')   // 合并转发
+  assert.equal(weFlowMessageType(57 * 2 ** 32 + 49), 'quote')  // 引用
+  assert.equal(weFlowMessageType(6 * 2 ** 32 + 49), 'link')    // 文件
+  assert.equal(weFlowMessageType(47), 'emoji')
+  assert.equal(weFlowMessageType(5 * 2 ** 32 + 48), 'other')   // 高位编码但不是 appmsg
 })
 
 test('creates a bounded-compatible message contract and preserves unknown types', () => {
